@@ -27,6 +27,11 @@ export function parseNostrpairUri(uri) {
 
   const secret = query.get("secret");
   if (!secret || !HEX64.test(secret)) throw new Error("qr: bad session secret");
+  // QR_002: an all-zero 32-byte session secret is structurally valid hex but
+  // trivially degenerate — deriving from it produces a fixed session_id/SAS/
+  // transcript_hash across every session and defeats the whole handshake.
+  // Reject before any key derivation or network work.
+  if (/^0{64}$/.test(secret)) throw new Error("qr: zero session secret");
 
   const relays = query.getAll("relay");
   if (relays.length === 0) throw new Error("qr: missing relay");

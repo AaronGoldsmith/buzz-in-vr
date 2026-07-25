@@ -1,4 +1,8 @@
 // Pure state-machine tests. No crypto, no network, no timers.
+//
+// In the two-phase design, payload EVENTS enter through noteBufferedPayload
+// (only an event id is tracked). Control messages (offer, sas-confirm,
+// complete, abort) still go through ingest().
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -25,10 +29,11 @@ function makeSession() {
     sasCode: V.sas_code,
     sasInput: hexToBytes(V.sas_input),
     expectedTranscriptHash: hexToBytes(V.transcript_hash),
+    ecdhShared: new Uint8Array(32),
   });
 }
 
-test("state: happy path — offer → sas-confirm → user SAS ok → payload → approve → COMPLETE", () => {
+test("state: happy path — offer → sas-confirm → payload event → user SAS ok → approve → COMPLETE", () => {
   const s = makeSession();
   const offer = s.buildOffer();
   assert.equal(offer.type, "offer");
@@ -39,13 +44,9 @@ test("state: happy path — offer → sas-confirm → user SAS ok → payload �
   assert.deepEqual(r1, { action: "await_payload" });
   assert.equal(s.state, State.SAS_CONFIRMED_BY_PEER);
 
-  // Payload arrives BEFORE user confirms SAS locally — must be buffered.
-  const payloadMsg = {
-    type: "payload",
-    payload_type: "custom",
-    payload: JSON.stringify({ relayUrl: "wss://x", pubkey: "aa".repeat(32), nsec: "nsec1throwaway" }),
-  };
-  const r2 = s.ingest(payloadMsg, "evt-2");
+  // Payload event arrives BEFORE user confirms SAS locally — must be buffered.
+  // Only an event id enters the state machine; the ciphertext lives in session.js.
+  const r2 = s.noteBufferedPayload("evt-2");
   assert.deepEqual(r2, { action: "await_user_consent" });
   assert.equal(s.state, State.PAYLOAD_BUFFERED);
 
@@ -73,7 +74,7 @@ test("state: peer abort aborts session", () => {
   assert.deepEqual(r, { action: "aborted", reason: AbortReason.PEER_ABORT });
 });
 
-test("state: duplicate event ID is silently ignored", () => {
+test("state: duplicate sas-confirm event ID is silently ignored", () => {
   const s = makeSession();
   s.buildOffer();
   s.ingest({ type: "sas-confirm", transcript_hash: V.transcript_hash }, "evt-1");
@@ -82,37 +83,43 @@ test("state: duplicate event ID is silently ignored", () => {
   assert.equal(s.state, State.SAS_CONFIRMED_BY_PEER);
 });
 
-test("state: out-of-order payload before sas-confirm is silently ignored", () => {
+test("state: out-of-order payload event before sas-confirm is silently ignored AND does not mutate seenEventIds (REPLAY_001/STATE_001)", () => {
   const s = makeSession();
   s.buildOffer();
-  const early = {
-    type: "payload",
-    payload_type: "custom",
-    payload: "{}",
-  };
-  const r = s.ingest(early, "evt-early");
+  const r = s.noteBufferedPayload("evt-early");
   assert.deepEqual(r, { action: "ignored", reason: "payload_out_of_order" });
   assert.equal(s.state, State.OFFER_SENT);
+  // The rejected event id must NOT be recorded.
+  assert.equal(s.seenEventIds.has("evt-early"), false);
 });
 
-test("state: timeout after handshake starts aborts with TIMEOUT", () => {
+test("state: out-of-order control message does not mutate seenEventIds", () => {
+  const s = makeSession();
+  s.buildOffer();
+  // Peer complete in OFFER_SENT is ignored per spec.
+  const r = s.ingest({ type: "complete", success: true }, "evt-oor");
+  assert.deepEqual(r, { action: "ignored", reason: "peer_complete" });
+  assert.equal(s.seenEventIds.has("evt-oor"), false);
+});
+
+test("state: timeout after handshake starts aborts with TIMEOUT and wipes ctx", () => {
   const s = makeSession();
   s.buildOffer();
   const r = s.handleTimeout();
   assert.deepEqual(r, { action: "aborted", reason: AbortReason.TIMEOUT });
   assert.equal(s.state, State.ABORTED);
+  // STATE_002/SECRET_002: ctx must be released after termination.
+  assert.equal(s.ctx, null);
 });
 
-test("state: user denying import aborts with USER_DENIED", () => {
+test("state: user denying import aborts with USER_DENIED and clears buffer", () => {
   const s = makeSession();
   s.buildOffer();
   s.ingest({ type: "sas-confirm", transcript_hash: V.transcript_hash }, "e1");
-  s.ingest(
-    { type: "payload", payload_type: "custom", payload: "{}" },
-    "e2"
-  );
+  s.noteBufferedPayload("e2");
   const r = s.denyImport();
   assert.deepEqual(r, { action: "aborted", reason: AbortReason.USER_DENIED });
+  assert.equal(s.pendingPayloadEventId, null);
 });
 
 test("state: markSasRejectedByUser aborts with SAS_MISMATCH", () => {
@@ -122,12 +129,15 @@ test("state: markSasRejectedByUser aborts with SAS_MISMATCH", () => {
   assert.deepEqual(r, { action: "aborted", reason: AbortReason.SAS_MISMATCH });
 });
 
-test("state: further messages after terminal state are ignored", () => {
+test("state: further messages after terminal state are ignored (idempotent)", () => {
   const s = makeSession();
   s.buildOffer();
   s.markSasRejectedByUser();
   const r = s.ingest({ type: "sas-confirm", transcript_hash: V.transcript_hash }, "e1");
   assert.deepEqual(r, { action: "ignored", reason: "terminal_state" });
+  // Double denial/abort is inert.
+  const again = s.denyImport();
+  assert.deepEqual(again, { action: "ignored", reason: "terminal_state" });
 });
 
 test("state: bogus message type after handshake aborts as PROTOCOL_ERROR", () => {
@@ -135,4 +145,36 @@ test("state: bogus message type after handshake aborts as PROTOCOL_ERROR", () =>
   s.buildOffer();
   const r = s.ingest({ type: "something-else" }, "e1");
   assert.deepEqual(r, { action: "aborted", reason: AbortReason.PROTOCOL_ERROR });
+});
+
+test("state: payload plaintext delivered via control-ingest is ignored (never leaks payload_type)", () => {
+  const s = makeSession();
+  s.buildOffer();
+  s.ingest({ type: "sas-confirm", transcript_hash: V.transcript_hash }, "e1");
+  const r = s.ingest({ type: "payload", payload_type: "custom", payload: "{}" }, "e-payload");
+  assert.deepEqual(r, { action: "ignored", reason: "payload_via_control_path" });
+  assert.equal(s.state, State.SAS_CONFIRMED_BY_PEER);
+  assert.equal(s.seenEventIds.has("e-payload"), false);
+});
+
+test("state: relay-exhausted signal aborts with RELAY_EXHAUSTED", () => {
+  const s = makeSession();
+  s.buildOffer();
+  const r = s.handleRelayExhausted();
+  assert.deepEqual(r, { action: "aborted", reason: AbortReason.RELAY_EXHAUSTED });
+});
+
+test("state: sasSasConfirmedByUser before payload gives consent_required as soon as payload buffers", () => {
+  const s = makeSession();
+  s.buildOffer();
+  s.ingest({ type: "sas-confirm", transcript_hash: V.transcript_hash }, "e1");
+  s.markSasConfirmedByUser();
+  const r = s.noteBufferedPayload("e2");
+  assert.deepEqual(r, { action: "consent_required" });
+});
+
+test("state: abort in WAITING state (before offer) is ignored", () => {
+  const s = makeSession();
+  const r = s.ingest({ type: "abort", reason: "premature" }, "e-early");
+  assert.deepEqual(r, { action: "ignored", reason: "unexpected_abort" });
 });

@@ -57,6 +57,11 @@ test("QR parser rejects http:// relay", () => {
   assert.throws(() => parseNostrpairUri(bad), /ws\(s\):\/\//);
 });
 
+test("QR parser rejects all-zero session secret (QR_002)", () => {
+  const bad = SYNTH_QR.replace(V.session_secret, "0".repeat(64));
+  assert.throws(() => parseNostrpairUri(bad), /zero session secret/);
+});
+
 test("session_id matches vector", () => {
   const id = deriveSessionId(hexToBytes(V.session_secret));
   assert.equal(bytesToHex(id), V.session_id);
