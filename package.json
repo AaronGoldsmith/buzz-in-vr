@@ -1,0 +1,14 @@
+{
+  "name": "buzz-in-vr",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Buzz Quest/WebXR client — spatial companion for a Buzz channel.",
+  "scripts": {
+    "test": "node --test src/pairing/*.test.js"
+  },
+  "dependencies": {
+    "@noble/hashes": "^1.5.0",
+    "@noble/secp256k1": "^2.1.0"
+  }
+}
